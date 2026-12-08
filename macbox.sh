@@ -32,7 +32,8 @@ Console & Backend:
 
 Display & Upscaling:
   --window <WxH>                  Max window size, e.g. 1280x720 or 1920x1080
-  --fullscreen | --no-fullscreen  Borderless window over the whole display (MACBOX_FULLSCREEN);
+  --fullscreen | --no-fullscreen  Borderless window over the whole display under the pointer
+                                  (MACBOX_FULLSCREEN); moved to another display, it fills that one.
                                   --window is then ignored. The title renders at the same
                                   resolution; only upscaling and frame generation output grow
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)

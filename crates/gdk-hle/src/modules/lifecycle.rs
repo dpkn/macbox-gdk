@@ -99,6 +99,19 @@ const TITLE_PROC: PCWSTR = w!("macbox.wndproc");
 /// The stand-in window shown for a title window (a property of the title's).
 const STAND_IN: PCWSTR = w!("macbox.standin");
 
+/// The stand-in covers a whole display (`MACBOX_FULLSCREEN`), and keeps
+/// covering the one it is moved to.
+static COVERING: AtomicBool = AtomicBool::new(false);
+
+/// The user is moving the stand-in: it is fitted to its display when the
+/// move ends, not under the pointer.
+static MOVING: AtomicBool = AtomicBool::new(false);
+
+/// `cover_display` is resizing the stand-in: the moves that resize sends
+/// back are its own, so they are not fitted again (if the system keeps the
+/// window off the exact display rect, fitting it again would never end).
+static FITTING: AtomicBool = AtomicBool::new(false);
+
 // The window the player sees is never the title's. A title makes its window
 // on one of its own threads and reads its messages only when that thread
 // gets round to it, which in a slow frame or a load is seconds apart; the
@@ -335,6 +348,7 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
         Some(_) => borderless(style, ex_style),
         None => (style, ex_style),
     };
+    COVERING.store(screen.is_some(), Ordering::Relaxed);
     let chrome = window_chrome(style, ex_style);
     let (x, y, width, height) = if let Some(screen) = screen {
         tracing::info!(
@@ -418,14 +432,78 @@ fn fullscreen_asked() -> bool {
 }
 
 /// The whole of the display `MACBOX_FULLSCREEN` covers, or none if it
-/// cannot be found.
+/// cannot be found: the one `MACBOX_WINDOW_SECONDARY` names, else the one
+/// under the pointer (where the title was just launched from), else the
+/// primary display.
 fn fullscreen_rect() -> Option<RECT> {
     if secondary_asked() {
         return secondary_monitor().map(|info| info.rcMonitor);
     }
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY;
-    monitor_at(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).map(|info| info.rcMonitor)
+    let mut pointer = POINT { x: 0, y: 0 };
+    // SAFETY: `pointer` is a live output point; on failure it stays at the
+    // origin, which is on the primary display.
+    unsafe { wm::GetCursorPos(&mut pointer) };
+    monitor_at(pointer, MONITOR_DEFAULTTOPRIMARY).map(|info| info.rcMonitor)
+}
+
+/// A covering stand-in moved (or its display changed): covers the whole of
+/// the display now holding most of it, as a fullscreen window does.
+fn cover_display(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    if !COVERING.load(Ordering::Relaxed)
+        || MOVING.load(Ordering::Relaxed)
+        || FITTING.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    // A minimized or hidden stand-in keeps its place: sizing it would
+    // restore it, and its rect then is not on any display.
+    // SAFETY: plain queries on our window.
+    if unsafe { wm::IsIconic(hwnd) != 0 || wm::IsWindowVisible(hwnd) == 0 } {
+        return;
+    }
+    let mut now = RECT::default();
+    // SAFETY: our window, on its thread; `now` is a live output rect.
+    let (known, monitor) = unsafe {
+        (
+            wm::GetWindowRect(hwnd, &mut now),
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+        )
+    };
+    let Some(screen) = monitor_info(monitor).map(|info| info.rcMonitor) else {
+        return;
+    };
+    if known != 0 && same_rect(&now, &screen) {
+        return;
+    }
+    tracing::info!(
+        left = screen.left,
+        top = screen.top,
+        right = screen.right,
+        bottom = screen.bottom,
+        "fullscreen title window moved: covering its new display"
+    );
+    FITTING.store(true, Ordering::Relaxed);
+    // SAFETY: our window, on its thread. Its WM_WINDOWPOSCHANGED comes back
+    // here while `FITTING` is set and is left alone.
+    unsafe {
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            screen.left,
+            screen.top,
+            screen.right - screen.left,
+            screen.bottom - screen.top,
+            wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+        );
+    }
+    FITTING.store(false, Ordering::Relaxed);
+}
+
+fn same_rect(a: &RECT, b: &RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
 }
 
 /// `style` and `ex_style` as a borderless popup: no caption, frame or
@@ -451,19 +529,24 @@ fn monitor_at(
     point: windows_sys::Win32::Foundation::POINT,
     fallback: windows_sys::Win32::Graphics::Gdi::MONITOR_FROM_FLAGS,
 ) -> Option<windows_sys::Win32::Graphics::Gdi::MONITORINFO> {
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromPoint};
-    // SAFETY: plain queries; the output struct is live.
-    unsafe {
-        let monitor = MonitorFromPoint(point, fallback);
-        if monitor.is_null() {
-            return None;
-        }
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info)
+    // SAFETY: a plain query.
+    monitor_info(unsafe { windows_sys::Win32::Graphics::Gdi::MonitorFromPoint(point, fallback) })
+}
+
+/// What the system knows of `monitor`, or none for a null one.
+fn monitor_info(
+    monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<windows_sys::Win32::Graphics::Gdi::MONITORINFO> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    if monitor.is_null() {
+        return None;
     }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a plain query; the output struct is live.
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
 }
 
 /// The work area of the display `MACBOX_WINDOW_SECONDARY` asks for.
@@ -587,6 +670,23 @@ extern "system" fn stand_in_proc(
         // No window menu from the keyboard (see `window_proc`): here it
         // would stop only this thread, but it takes keys the title wants.
         wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_KEYMENU as usize => return 0,
+        // A fullscreen stand-in moved to another display fills that one.
+        wm::WM_ENTERSIZEMOVE => MOVING.store(true, Ordering::Relaxed),
+        wm::WM_EXITSIZEMOVE => {
+            MOVING.store(false, Ordering::Relaxed);
+            cover_display(hwnd);
+        }
+        // Only a change of place or size: activation and z-order changes
+        // send this too.
+        wm::WM_WINDOWPOSCHANGED => {
+            // SAFETY: the system passes a live WINDOWPOS with this message.
+            let flags = unsafe { (*(lparam as *const wm::WINDOWPOS)).flags };
+            let still = wm::SWP_NOMOVE | wm::SWP_NOSIZE;
+            if flags & still != still {
+                cover_display(hwnd);
+            }
+        }
+        wm::WM_DISPLAYCHANGE => cover_display(hwnd),
         DESTROY_STAND_IN => {
             // SAFETY: our window, on its thread.
             unsafe { wm::DestroyWindow(hwnd) };
