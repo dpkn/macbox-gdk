@@ -459,6 +459,8 @@ export_if_set MACBOX_WINDOW_MAX "$ENV_WINDOW"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"
 export_if_set MACBOX_METALFX_FG "$ENV_FG"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"
+# The Metal bridge reads MACBOX_METAL_FPS_OVERLAY; MACBOX_FPS_HUD alone is not read.
+export_if_set MACBOX_METAL_FPS_OVERLAY "$ENV_HUD"
 export_if_set MACBOX_METAL_MAX_TEX_DIM "$ENV_MAX_TEX_DIM"
 export_if_set MACBOX_METAL_RT_COMPRESS "$ENV_RT_COMPRESS"
 export_if_set MACBOX_METAL_HW_RT "$ENV_HW_RT"
