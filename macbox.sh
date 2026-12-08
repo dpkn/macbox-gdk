@@ -48,6 +48,11 @@ GPU, Shaders & Streaming:
   --read-watch | --no-read-watch  Toggle CPU read-watch diagnostics for texback
   --fault-tracking | --no-fault-tracking  Toggle write-fault page tracking
   --dstorage-workers <N>          DirectStorage worker thread count (default: 6)
+  --prewarm                       Translate and compile every pipeline the title creates as it
+                                  creates it (MACBOX_PREWARM_ALL=1). Run once after a rebuild that
+                                  changed the shader translator, with the same flags you play with,
+                                  wait at the title screen until the log says
+                                  'host pipelines all made', then quit and play normally.
 
 Paths & Caches:
   --cache-dir <dir>               Shader/pipeline cache dir (default: ~/Library/Caches/macbox-gdk/cache)
@@ -172,6 +177,7 @@ ENV_KEYMAP=""
 ENV_MOUSE_SENS=""
 ENV_MOUSE_DEADZONE=""
 ENV_STEER_RAMP=""
+ENV_PREWARM=""
 
 require_val() {
     [ $# -ge 2 ] || { echo "macbox: option '$1' requires a value" >&2; exit 1; }
@@ -396,6 +402,8 @@ while [ $# -gt 0 ]; do
             ENV_STEER_RAMP="1"; shift ;;
         --diagnostics)
             ENV_DIAGNOSTICS="1"; shift ;;
+        --prewarm)
+            ENV_PREWARM="1"; shift ;;
         --dry-run)
             DRY_RUN=1; shift ;;
         --)
@@ -481,6 +489,11 @@ export_if_set MACBOX_KEYMAP "$ENV_KEYMAP"
 export_if_set MACBOX_MOUSE_SENS "$ENV_MOUSE_SENS"
 export_if_set MACBOX_MOUSE_DEADZONE "$ENV_MOUSE_DEADZONE"
 export_if_set MACBOX_STEER_RAMP "$ENV_STEER_RAMP"
+export_if_set MACBOX_PREWARM_ALL "$ENV_PREWARM"
+if [ -n "$ENV_PREWARM" ] && [ "$DRY_RUN" -eq 0 ]; then
+    echo "macbox: prewarm: every pipeline the title creates is translated and compiled now;"
+    echo "macbox: prewarm: wait at the title screen for 'host pipelines all made', then quit and relaunch without --prewarm"
+fi
 
 # Build gdk-run argument list while preserving any trailing `-- <title-args>` verbatim.
 if [ "$DRY_RUN" -eq 1 ]; then
