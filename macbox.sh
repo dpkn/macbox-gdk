@@ -32,6 +32,9 @@ Console & Backend:
 
 Display & Upscaling:
   --window <WxH>                  Max window size, e.g. 1280x720 or 1920x1080
+  --fullscreen | --no-fullscreen  Borderless window over the whole display (MACBOX_FULLSCREEN);
+                                  --window is then ignored. The title renders at the same
+                                  resolution; only upscaling and frame generation output grow
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
   --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG)
   --fps-hud | --no-fps-hud        Toggle in-window FPS/RAM HUD (MACBOX_FPS_HUD)
@@ -147,6 +150,7 @@ DRY_RUN=0
 
 ENV_GPU=""
 ENV_WINDOW=""
+ENV_FULLSCREEN=""
 ENV_RETINA=""
 ENV_FG=""
 ENV_HUD=""
@@ -300,6 +304,10 @@ while [ $# -gt 0 ]; do
             require_val "$@"; ENV_WINDOW="$2"; shift 2 ;;
         --window=*)
             ENV_WINDOW="${1#*=}"; shift ;;
+        --fullscreen)
+            ENV_FULLSCREEN="1"; shift ;;
+        --no-fullscreen)
+            ENV_FULLSCREEN="0"; shift ;;
         --retina)
             ENV_RETINA="1"; shift ;;
         --no-retina)
@@ -456,6 +464,7 @@ fi
 
 export_if_set MACBOX_GPU "$ENV_GPU"
 export_if_set MACBOX_WINDOW_MAX "$ENV_WINDOW"
+export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"
 export_if_set MACBOX_METALFX_FG "$ENV_FG"
 export_if_set MACBOX_FPS_HUD "$ENV_HUD"

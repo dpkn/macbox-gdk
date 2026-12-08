@@ -327,8 +327,30 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
     if title.is_null() {
         return;
     }
+    let screen = fullscreen_asked().then(fullscreen_rect).flatten();
+    if fullscreen_asked() && screen.is_none() {
+        tracing::warn!("MACBOX_FULLSCREEN: no display to cover; showing a window instead");
+    }
+    let (style, ex_style) = match screen {
+        Some(_) => borderless(style, ex_style),
+        None => (style, ex_style),
+    };
     let chrome = window_chrome(style, ex_style);
-    let (x, y, width, height) = if secondary_asked() {
+    let (x, y, width, height) = if let Some(screen) = screen {
+        tracing::info!(
+            left = screen.left,
+            top = screen.top,
+            right = screen.right,
+            bottom = screen.bottom,
+            "title window made borderless over the whole display (MACBOX_FULLSCREEN)"
+        );
+        (
+            screen.left,
+            screen.top,
+            screen.right - screen.left,
+            screen.bottom - screen.top,
+        )
+    } else if secondary_asked() {
         let Some(area) = secondary_work_area() else {
             tracing::error!(
                 "secondary display unavailable or ambiguous; refusing to show title window"
@@ -387,22 +409,52 @@ pub fn secondary_asked() -> bool {
         .is_ok_and(|v| v == "1" || secondary_point(&v).is_some())
 }
 
+/// Whether `MACBOX_FULLSCREEN=1` asks for the title's window to cover its
+/// whole display (menu bar included) with no frame: the primary display,
+/// or the one `MACBOX_WINDOW_SECONDARY` names. `MACBOX_WINDOW_MAX` then has
+/// no effect; the title's render targets are unchanged either way.
+fn fullscreen_asked() -> bool {
+    std::env::var("MACBOX_FULLSCREEN").is_ok_and(|v| v == "1")
+}
+
+/// The whole of the display `MACBOX_FULLSCREEN` covers, or none if it
+/// cannot be found.
+fn fullscreen_rect() -> Option<RECT> {
+    if secondary_asked() {
+        return secondary_monitor().map(|info| info.rcMonitor);
+    }
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY;
+    monitor_at(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).map(|info| info.rcMonitor)
+}
+
+/// `style` and `ex_style` as a borderless popup: no caption, frame or
+/// edges, keeping the bits that are not decoration.
+fn borderless(style: u32, ex_style: u32) -> (u32, u32) {
+    let keep = wm::WS_VISIBLE | wm::WS_DISABLED | wm::WS_CLIPCHILDREN | wm::WS_CLIPSIBLINGS;
+    let edges = wm::WS_EX_DLGMODALFRAME
+        | wm::WS_EX_WINDOWEDGE
+        | wm::WS_EX_CLIENTEDGE
+        | wm::WS_EX_STATICEDGE;
+    ((style & keep) | wm::WS_POPUP, ex_style & !edges)
+}
+
 /// `x,y` as a desktop point.
 fn secondary_point(v: &str) -> Option<(i32, i32)> {
     let (x, y) = v.split_once(',')?;
     Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
 }
 
-/// The work area of the display `MACBOX_WINDOW_SECONDARY=x,y` names, or
-/// none if no display holds that point.
-fn work_area_at(x: i32, y: i32) -> Option<RECT> {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
-    };
+/// The display holding `point` (or the one `fallback` picks when none
+/// does), or none.
+fn monitor_at(
+    point: windows_sys::Win32::Foundation::POINT,
+    fallback: windows_sys::Win32::Graphics::Gdi::MONITOR_FROM_FLAGS,
+) -> Option<windows_sys::Win32::Graphics::Gdi::MONITORINFO> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromPoint};
     // SAFETY: plain queries; the output struct is live.
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
+        let monitor = MonitorFromPoint(point, fallback);
         if monitor.is_null() {
             return None;
         }
@@ -410,20 +462,27 @@ fn work_area_at(x: i32, y: i32) -> Option<RECT> {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcWork)
+        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info)
     }
+}
+
+/// The work area of the display `MACBOX_WINDOW_SECONDARY` asks for.
+fn secondary_work_area() -> Option<RECT> {
+    secondary_monitor().map(|info| info.rcWork)
 }
 
 /// Select the display `MACBOX_WINDOW_SECONDARY` asks for: with `x,y` the
 /// one holding that point (for layouts with several extra displays), else
 /// exactly one non-primary monitor, or refuse an ambiguous layout.
-fn secondary_work_area() -> Option<RECT> {
+fn secondary_monitor() -> Option<windows_sys::Win32::Graphics::Gdi::MONITORINFO> {
     if let Some((x, y)) = std::env::var("MACBOX_WINDOW_SECONDARY")
         .ok()
         .as_deref()
         .and_then(secondary_point)
     {
-        return work_area_at(x, y);
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL;
+        return monitor_at(POINT { x, y }, MONITOR_DEFAULTTONULL);
     }
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -441,14 +500,14 @@ fn secondary_work_area() -> Option<RECT> {
         // SAFETY: the callback receives a monitor from the OS and a live output struct.
         if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
             // SAFETY: data points to the callback's live collection.
-            unsafe { &mut *(data as *mut Vec<Option<RECT>>) }.push(None);
+            unsafe { &mut *(data as *mut Vec<Option<MONITORINFO>>) }.push(None);
         } else if info.dwFlags & wm::MONITORINFOF_PRIMARY == 0 {
             // SAFETY: data points to the callback's live collection.
-            unsafe { &mut *(data as *mut Vec<Option<RECT>>) }.push(Some(info.rcWork));
+            unsafe { &mut *(data as *mut Vec<Option<MONITORINFO>>) }.push(Some(info));
         }
         1
     }
-    let mut areas: Vec<Option<RECT>> = Vec::new();
+    let mut areas: Vec<Option<MONITORINFO>> = Vec::new();
     // SAFETY: the synchronous enumeration passes our live collection to collect.
     let ok = unsafe {
         EnumDisplayMonitors(
@@ -791,6 +850,16 @@ mod tests {
             "secondary work area: {},{} to {},{}",
             secondary.left, secondary.top, secondary.right, secondary.bottom
         );
+    }
+
+    #[test]
+    fn borderless_drops_the_frame_and_keeps_visibility() {
+        let style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN;
+        let ex_style = wm::WS_EX_WINDOWEDGE | wm::WS_EX_APPWINDOW;
+        let (style, ex_style) = borderless(style, ex_style);
+        assert_eq!(style, wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN);
+        assert_eq!(ex_style, wm::WS_EX_APPWINDOW);
+        assert_eq!(window_chrome(style, ex_style), (0, 0));
     }
 
     #[test]
